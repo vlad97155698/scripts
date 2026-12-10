@@ -28,6 +28,7 @@ CURL_AUTH_FILE=''
 INIT_OVERRIDE=''
 INIT_CONTAINER_ACTIVE=0
 STARTED_THIS_RUN=0
+RESUME_INTERRUPTED=0
 
 log() { printf '\n[wg-easy-004] %s\n' "$*"; }
 warn() { printf '\n[wg-easy-004][WARN] %s\n' "$*" >&2; }
@@ -42,12 +43,15 @@ Usage:
   sudo bash WG-Easy-Server-Installer-004.sh --country DE --count 10 --host 203.0.113.5
   sudo bash WG-Easy-Server-Installer-004.sh --country NL --export-existing
   sudo bash WG-Easy-Server-Installer-004.sh --country NL --no-clients
+  sudo bash WG-Easy-Server-Installer-004.sh --country DE --count 25 --resume-install
 
 Options:
   --country NL|DE|PL...  Two-letter country code (auto-detected if omitted)
   --host auto|IPv4      Public IPv4 endpoint; auto by default
   --count N             Number of NEW clients (default: 0)
   --no-clients          Equivalent to --count 0
+  --resume-install      Resume ONLY an interrupted installation belonging to
+                        this installer; never replace the existing container
   --export-existing     Re-download ONLY missing .conf for previously created
                         clients matching COUNTRY_IP-N; never overwrite files
   --admin-user NAME     Initial wg-easy admin username (default: admin)
@@ -102,6 +106,7 @@ while (( $# > 0 )); do
       shift 2 ;;
     --no-clients) COUNT=0; shift ;;
     --export-existing) EXPORT_EXISTING=1; shift ;;
+    --resume-install) RESUME_INTERRUPTED=1; shift ;;
     -h|--help) usage; exit 0 ;;
     --refresh-endpoints) die 'Destructive --refresh-endpoints was REMOVED. Use manual reviewed migration.' ;;
     *) die "Unknown option: $1" ;;
@@ -222,17 +227,35 @@ check_auth() {
 }
 
 wait_api() {
-  local result i
+  # Inspect HTTP status separately; an incorrect password should not look like
+  # a slow startup for 120 seconds. Avoid printing API response/credentials.
+  local i code response_file bad_auth=0
+  response_file="$(mktemp /tmp/wg-easy-004-response.XXXXXXXX)"
   for ((i=0; i<120; i++)); do
-    result="$(list_clients 2>/dev/null || true)"
-    if jq -e 'type == "array"' <<< "$result" >/dev/null 2>&1; then
-      return 0
+    code="$(curl -sS --connect-timeout 5 --max-time 10 --config "$CURL_AUTH_FILE" \
+      -o "$response_file" -w '%{http_code}' "${API_URL}/api/client" 2>/dev/null || true)"
+    if [[ "$code" == '200' ]]; then
+      if jq -e 'type == "array"' < "$response_file" >/dev/null 2>&1; then
+        rm -f -- "$response_file"
+        return 0
+      fi
+      rm -f -- "$response_file"
+      die 'API returned HTTP 200 but unexpected JSON; review WG-Easy API version.'
+    elif [[ "$code" == '401' || "$code" == '403' ]]; then
+      (( bad_auth+=1 ))
+      if (( bad_auth >= 6 )); then
+        rm -f -- "$response_file"
+        die "API HTTP $code (authentication denied). Check username/password. If the admin password was reset, rerun with the NEW password and --resume-install for unfinished setups."
+      fi
+    else
+      bad_auth=0
     fi
     sleep 1
   done
+  rm -f -- "$response_file"
   warn 'WG-Easy API not ready. Last container log messages:'
   docker logs --tail 35 wg-easy >&2 || true
-  die 'Timed out waiting for authenticated WG-Easy v15 API. Verify credentials, firewall and logs.'
+  die 'Timed out waiting for authenticated WG-Easy v15 API. Review container logs.'
 }
 
 write_compose_file() {
@@ -288,6 +311,9 @@ fresh_install() {
   local j_user j_pass j_host
   j_user="$(jq -cn --arg v "$ADMIN_USER" '$v')"
   j_pass="$(jq -cn --arg v "$PASSWORD" '$v')"
+  # JSON quoting does not protect '$' from Docker Compose interpolation.
+  # Escape every dollar sign as '$$' in Compose YAML values (not the password).
+  j_pass="${j_pass//\$/\$\$}"
   j_host="$(jq -cn --arg v "$HOST" '$v')"
   cat > "$INIT_OVERRIDE" <<YAML
 services:
@@ -315,6 +341,33 @@ YAML
   chmod 600 "$META_FILE"
   STARTED_THIS_RUN=1
   log 'WG-Easy installed successfully. Existing data will be preserved on subsequent runs.'
+}
+
+
+resume_interrupted_installation() {
+  # Intended only for installations started by this same script that stopped
+  # before installer.meta was written (e.g. original broken password bootstrap).
+  # Explicit opt-in; NEVER recreate containers or reset persisted WG data.
+  [[ -f "$COMPOSE_FILE" ]] || die "Missing $COMPOSE_FILE. Cannot resume safely."
+  [[ -f "$DATA_DIR/wg-easy.db" ]] || die 'Missing wg-easy.db. Refusing to adopt unknown installation.'
+  docker container inspect wg-easy >/dev/null 2>&1 || die 'Expected wg-easy container is missing; manual assessment required.'
+  local project image_name mounted_data
+  project="$(docker inspect wg-easy --format '{{index .Config.Labels "com.docker.compose.project"}}' 2>/dev/null || true)"
+  image_name="$(docker inspect wg-easy --format '{{.Config.Image}}' 2>/dev/null || true)"
+  mounted_data="$(docker inspect wg-easy --format '{{range .Mounts}}{{if eq .Destination "/etc/wireguard"}}{{.Source}}{{end}}{{end}}' 2>/dev/null || true)"
+  [[ "$project" == 'wg-easy-installer' ]] || die 'Container not owned by this installer; refusing to adopt.'
+  [[ "$image_name" == "$WG_IMAGE" ]] || die "Wrong container image $image_name; refusing to adopt."
+  [[ "$mounted_data" == "$DATA_DIR" ]] || die 'Wrong container data mount; refusing to adopt.'
+  [[ "$(docker inspect wg-easy --format '{{.State.Running}}' 2>/dev/null || true)" == 'true' ]] || \
+    die 'Container is stopped; inspect why before resuming. No restart was attempted.'
+  log 'Recognized an interrupted 004 installation; verifying current admin credentials without restarting container.'
+  wait_api
+  # Admin authenticated and the original container/data mount are intact.
+  # Do not edit Docker Compose, database or peers. Save ownership metadata only.
+  printf 'version=%s\nhost=%s\ncountry=%s\nimage=%s\n' \
+    "$SCRIPT_VERSION" "$HOST" "$COUNTRY" "$WG_IMAGE" > "$META_FILE"
+  chmod 600 "$META_FILE"
+  log 'Interrupted installation adopted successfully. No existing peers modified.'
 }
 
 load_existing_installation() {
@@ -433,8 +486,14 @@ main() {
   install_docker
   write_auth_file
   if [[ -f "$META_FILE" ]]; then
+    (( RESUME_INTERRUPTED == 0 )) || die '--resume-install is unnecessary: installation metadata already exists.'
     load_existing_installation
+  elif (( RESUME_INTERRUPTED == 1 )); then
+    resume_interrupted_installation
   else
+    if [[ -f "$COMPOSE_FILE" ]] || docker container inspect wg-easy >/dev/null 2>&1; then
+      die 'Existing/incomplete WG-Easy installation detected. If originally created by 004, verify it and use --resume-install. No containers/data were changed.'
+    fi
     fresh_install
   fi
   if command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then
